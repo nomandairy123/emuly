@@ -341,14 +341,14 @@ class StreamRelay:
                         self.broadcast(1, payload)
                     elif opcode == 2:  # binary video packet
                         last_pkt = time.time()
-                # Remember the config + latest keyframe: a browser joining /live
-                # later missed the config the hub sent at connect, and without it
-                # it can never configure its decoder.
-                if payload:
-                    if payload[0] & 2:
-                        self.latest_config = payload
-                    elif payload[0] & 1:
-                        self.latest_keyframe = payload
+                        # Remember the config + latest keyframe: a browser joining /live
+                        # later missed the config the hub sent at connect, and without it
+                        # it can never configure its decoder.
+                        if payload:
+                            if payload[0] & 2:
+                                self.latest_config = payload
+                            elif payload[0] & 1:
+                                self.latest_keyframe = payload
                         if len(payload) >= 17 and not (payload[0] & 2):
                             # Ack every frame at once: the runner holds
                             # back frames until it sees the ack.
