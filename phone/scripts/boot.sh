@@ -121,7 +121,7 @@ ph_end
 # wait from picture to icons grew from 12.7 s to 16.8 s. The median 95th-percentile
 # scrolling frame gap grew from 168 ms to 231 ms, with longer gaps in three pairs.
 flags=(-no-window -no-boot-anim -gpu swiftshader -no-metrics
-       -feature -Vulkan -camera-back none -camera-front none -port "$PORT"
+       -feature -Vulkan -camera-back virtualscene -camera-front emulated -port "$PORT"
        -no-snapshot)
 # -no-snapshot skips the load AND stops the save on exit. The save is the 2.5 GB
 # ram.bin write that made every stop take ~20 s and every wake load it again.
@@ -139,10 +139,28 @@ if [ "$MODE" = "resume" ]; then
   echo "note: resume requested; every boot is cold (issue #15)"
 fi
 
-# Egress (docs/phone-proxy-plan.md): every guest TCP connection goes to the runner gateway
-# (egress.mjs on 127.0.0.1:8792), so `emuly proxy` can change the path with no restart.
-# Gateway down = no internet for the phone (fail closed). It never goes direct.
-flags+=(-http-proxy "http://127.0.0.1:$EGRESS_PORT")
+# Egress: every guest TCP connection goes through the local proxy
+# (phone/scripts/proxy8080.py on 127.0.0.1:8080, reached by the guest as
+# 10.0.2.2:8080). The runner gateway (egress.mjs on 127.0.0.1:8792) is not used:
+# it never starts (phone/runner/ws.cjs is missing), so the phone had no internet.
+# Proxy down = no internet for the phone (fail closed). It never goes direct.
+# Start the proxy here if nothing is listening on 127.0.0.1:8080 yet, so a
+# fresh Codespace (or a restarted one) boots the phone with internet.
+PROXY_PORT=8080
+PROXY_URL="http://127.0.0.1:$PROXY_PORT"
+proxy_listening() { (exec 3<> /dev/tcp/127.0.0.1/$PROXY_PORT) 2>/dev/null; }
+proxy_up() { [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -x "$PROXY_URL" https://example.com)" = "200" ]; }
+if ! proxy_listening; then
+  echo "Starting local egress proxy on 127.0.0.1:$PROXY_PORT ..."
+  setsid nohup python3 "$(cd "$(dirname "$0")" && pwd)/proxy8080.py" > /tmp/proxy8080.log 2>&1 < /dev/null &
+  for _ in $(seq 1 30); do
+    proxy_up && break
+    sleep 1
+  done
+  proxy_up || { echo "ERROR: local egress proxy did not come up on 127.0.0.1:$PROXY_PORT (see /tmp/proxy8080.log)"; exit 1; }
+fi
+echo "Local egress proxy is up on 127.0.0.1:$PROXY_PORT."
+flags+=(-http-proxy "http://10.0.2.2:8080")
 # DNS goes to egress-dns.mjs on 127.0.0.77:53 (127.0.0.53 is systemd-resolved). Port 53 needs
 # a copy of node with cap_net_bind_service. If that fails, DNS stays on the codespace resolver.
 source "$(dirname "$0")/node-path.sh"
@@ -155,7 +173,7 @@ if [ -x "$node53" ] && ! pgrep -f "emuly-node53 .*egress-dns.mj[s]" >/dev/null; 
   for _ in $(seq 1 20); do grep -q "emuly dns on" /tmp/emuly-dns.log 2>/dev/null && break; sleep 0.1; done
 fi
 if pgrep -f "emuly-node53 .*egress-dns.mj[s]" >/dev/null; then
-  flags+=(-dns-server 127.0.0.77)
+  flags+=(-dns-server 8.8.8.8)
 else
   echo "note: egress dns did not start; the phone uses the codespace resolver"
 fi
