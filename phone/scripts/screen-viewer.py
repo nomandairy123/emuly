@@ -26,6 +26,7 @@ Open:
 import base64
 import hashlib
 import hmac as hmac_mod
+import io
 import json
 import os
 import secrets
@@ -37,6 +38,8 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+_shot_cache = {"t": 0.0, "data": b"", "scale": "0.5"}
+_shot_lock = threading.Lock()
 RUNNER = "http://127.0.0.1:8790"
 DIRECT_HOST = "127.0.0.1"
 DIRECT_PORT = 8791
@@ -226,7 +229,7 @@ class StreamRelay:
         conn = WSConn(sock, mask_out=True)
         ws_key = base64.b64encode(os.urandom(16)).decode()
         req = "\r\n".join([
-            "GET /stream?ticket=%s&quality=%s HTTP/1.1" % (ticket, self.quality),
+            "GET /stream?audio=1&ticket=%s&quality=%s HTTP/1.1" % (ticket, self.quality),
             "Host: %s:%d" % (DIRECT_HOST, DIRECT_PORT),
             "Upgrade: websocket",
             "Connection: Upgrade",
@@ -395,6 +398,7 @@ HTML = r"""<!doctype html>
   <button id="back">Back</button>
   <button id="home">Home</button>
   <button id="refresh">Refresh</button>
+  <button id="sound">Sound: Off</button>
 </div>
 <div class="row">
   <input id="text" type="text" placeholder="Type text to send to the phone..." autocomplete="off">
@@ -441,7 +445,12 @@ function paintBitmap(bmp, w, h, scale) {
   frameW = w; frameH = h; frameScale = scale;
   liveText();
 }
+let shotBusy = false;
 async function shot() {
+  if (shotBusy) return; shotBusy = true;
+  try { return await shotOnce(); } finally { shotBusy = false; }
+}
+async function shotOnce() {
   try {
     const r = await fetch('/api/shot?t=' + Date.now());
     if (!r.ok) throw new Error('HTTP ' + r.status);
@@ -455,6 +464,90 @@ async function shot() {
     paintBitmap(bmp, bmp.width, bmp.height, sc);
   } catch (e) { /* keep the last frame; the next poll retries */ }
 }
+
+// Phone audio: scrcpy Opus packets arrive on the same /live socket
+// (flags bit 4). They used to be dropped, so the viewer was silent.
+// Decoded with WebCodecs AudioDecoder and played via WebAudio.
+// Autoplay rules require a user tap, hence the Sound button.
+let audioCtx = null, audioDec = null, audioOn = false, audioNext = 0;
+let audioPackets = 0, audioBytes = 0, audioLevel = 0;
+window.__audioStats = () => ({on: audioOn, packets: audioPackets,
+  bytes: audioBytes, level: audioLevel,
+  ctx: audioCtx ? audioCtx.state : 'none'});
+function setSoundLabel() {
+  document.getElementById('sound').textContent =
+    'Sound: ' + (audioOn ? 'On' : 'Off');
+}
+function ensureAudio() {
+  if (audioCtx) return true;
+  try {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (typeof AudioDecoder === 'undefined') return false;
+    audioDec = new AudioDecoder({
+      output: (frame) => {
+        try {
+          const ch = frame.numberOfChannels, n = frame.numberOfFrames;
+          const buf = audioCtx.createBuffer(ch, n, frame.sampleRate);
+          let peak = 0;
+          for (let c = 0; c < ch; c++) {
+            const d = buf.getChannelData(c);
+            frame.copyTo(d, {planeIndex: c});
+            for (let i = 0; i < n; i += 16)
+              peak = Math.max(peak, Math.abs(d[i]));
+          }
+          audioLevel = peak;
+          const src = audioCtx.createBufferSource();
+          src.buffer = buf; src.connect(audioCtx.destination);
+          const t = Math.max(audioCtx.currentTime + 0.03, audioNext);
+          src.start(t); audioNext = t + buf.duration;
+        } catch (e) { /* keep video/touch alive */ }
+        frame.close();
+      },
+      error: () => { audioDec = null; }
+    });
+    audioDec.configure({codec: 'opus', sampleRate: 48000,
+                        numberOfChannels: 2});
+    return true;
+  } catch (e) { return false; }
+}
+function decodeAudio(packet) {
+  audioPackets++; audioBytes += packet.data.length;
+  if (audioOn && audioPackets % 50 === 0) document.getElementById('sound').textContent = 'Sound: On (' + audioPackets + ' pkts)';
+  if (!audioOn || !audioDec || packet.config) return;
+  try {
+    audioDec.decode(new EncodedAudioChunk({
+      type: 'key', timestamp: packet.pts, data: packet.data}));
+  } catch (e) { /* drop packet, never break video */ }
+}
+document.getElementById('sound').addEventListener('click', async () => {
+  if (!audioOn) {
+    if (!ensureAudio()) {
+      document.getElementById('sound').textContent = 'Sound: N/A';
+      return;
+    }
+    await audioCtx.resume();
+    // Screenshot-polling clients (no WebCodecs video) have no /live
+    // socket, so no audio would ever arrive. Open one just for audio;
+    // video packets on it are ignored. Only if main socket is silent.
+    setTimeout(() => {
+      if (audioOn && audioPackets === 0 && !window.__audioWs) {
+        const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const ws = new WebSocket(proto + '//' + location.host + '/live');
+        ws.binaryType = 'arraybuffer'; window.__audioWs = ws;
+        ws.onmessage = (ev) => {
+          const pkt = videoPacket(ev.data);
+          if (pkt && pkt.audio) decodeAudio(pkt);
+        };
+        ws.onclose = () => { window.__audioWs = null; };
+      }
+    }, 1500);
+    audioNext = 0; audioOn = true;
+  } else {
+    audioOn = false;
+    if (audioCtx) await audioCtx.suspend();
+  }
+  setSoundLabel();
+});
 function videoPacket(buf) {
   if (buf.byteLength <= 17 || buf.byteLength > 8 * 1024 * 1024 + 17) throw new Error('Invalid video packet');
   const view = new DataView(buf);
@@ -584,7 +677,7 @@ function onVideoMessage(event) {
   }
   let packet;
   try { packet = videoPacket(event.data); } catch (e) { return; }
-  if (packet.audio) return;
+  if (packet.audio) { decodeAudio(packet); return; }
   if (packet.config) {
     configureDecoder(packet.data).then(ok => { if (!ok) { usePoll(); scheduleVideoRetry(); } });
     return;
@@ -655,11 +748,23 @@ function scheduleVideoRetry() {
     if (!videoMode) { stopPoll(); if (!startVideo()) startPoll(); }
   }, d);
 }
-function startPoll() {
-  if (pollTimer) return;
-  pollTimer = setInterval(shot, 1000); shot();
+let polling = false;
+async function pollLoop() {
+  while (polling) {
+    const t0 = performance.now();
+    await shot();
+    // Next frame as soon as the last one lands (was fixed 1s interval,
+    // which capped fallback at ~0.5-1 fps and could overlap requests).
+    // Small floor so a fast local shot does not spin the CPU.
+    const wait = Math.max(30, 120 - (performance.now() - t0));
+    await new Promise(r => setTimeout(r, wait));
+  }
 }
-function stopPoll() { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } }
+function startPoll() {
+  if (polling) return;
+  polling = true; pollTimer = 1; pollLoop();
+}
+function stopPoll() { polling = false; pollTimer = null; }
 function usePoll() { stopVideo(); startPoll(); }
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden && held) { paintFrame(held); held.close(); held = null; }
@@ -677,15 +782,21 @@ function phoneXY(clientX, clientY) {
   return { x, y };
 }
 let downPos = null;
-canvas.addEventListener('pointerdown', e => { downPos = { x: e.clientX, y: e.clientY }; });
+canvas.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
+  downPos = { x: e.clientX, y: e.clientY, t: performance.now() };
+});
+canvas.addEventListener('pointercancel', () => { downPos = null; });
+canvas.addEventListener('contextmenu', e => e.preventDefault());
 canvas.addEventListener('pointerup', e => {
   if (!downPos) return;
   const dist = Math.hypot(e.clientX - downPos.x, e.clientY - downPos.y);
   const p1 = phoneXY(downPos.x, downPos.y);
-  if (dist < 12) post('/api/tap', p1);
-  else { const p2 = phoneXY(e.clientX, e.clientY); post('/api/swipe', { x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y, ms: 300 }); }
+  if (dist < 24) post('/api/tap', p1);
+  else { const p2 = phoneXY(e.clientX, e.clientY); post('/api/swipe', { x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y, ms: Math.min(600, Math.max(120, Math.round(performance.now() - (downPos.t || performance.now())))) }); }
   downPos = null;
-  if (!videoMode) setTimeout(shot, 350);
+  if (!videoMode) { setTimeout(shot, 60); setTimeout(shot, 350); }
 });
 document.getElementById('back').onclick = () => post('/api/key', { key: 'back' });
 document.getElementById('home').onclick = () => post('/api/key', { key: 'home' });
@@ -724,12 +835,39 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/live":
             self._handle_live()
         elif path == "/api/shot":
-            try:
-                with urllib.request.urlopen(RUNNER + "/screenshot?scale=0.5", timeout=20) as r:
-                    self._send(200, r.read(), "image/png",
-                               {"x-screenshot-scale": r.headers.get("x-screenshot-scale") or "0.5"})
-            except Exception as e:
-                self._send(502, json.dumps({"ok": False, "error": str(e)}))
+            # Fast small JPEG for screenshot-polling clients: a 344 KB PNG
+            # was ~0.5 fps over the tunnel; JPEG q65 same size is ~10x less.
+            now = time.time()
+            with _shot_lock:
+                cached = _shot_cache["data"] if now - _shot_cache["t"] < 0.25 else b""
+                scale = _shot_cache["scale"]
+            if cached:
+                self._send(200, cached, "image/jpeg",
+                           {"x-screenshot-scale": scale,
+                            "cache-control": "no-store"})
+            else:
+                try:
+                    with urllib.request.urlopen(
+                            RUNNER + "/screenshot?scale=0.5", timeout=20) as r:
+                        data = r.read()
+                        scale = r.headers.get("x-screenshot-scale") or "0.5"
+                    ctype = "image/png"
+                    try:
+                        from PIL import Image
+                        img = Image.open(io.BytesIO(data)).convert("RGB")
+                        buf = io.BytesIO()
+                        img.save(buf, "JPEG", quality=65, optimize=True)
+                        data = buf.getvalue(); ctype = "image/jpeg"
+                    except Exception:
+                        pass
+                    with _shot_lock:
+                        _shot_cache.update(t=time.time(), data=data, scale=scale)
+                    self._send(200, data, ctype,
+                               {"x-screenshot-scale": scale,
+                                "cache-control": "no-store"})
+                except Exception as e:
+                    self._send(502, json.dumps(
+                        {"ok": False, "error": str(e)}))
         elif path == "/health":
             self._send(200, json.dumps({"ok": True, "viewer": True}))
         else:
